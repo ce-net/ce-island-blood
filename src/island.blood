@@ -1,0 +1,1018 @@
+namespace ce_island
+
+pub const CELL_ID: str = "cell:ce.island@1.0.0"
+pub const PROTOCOL_TAG: str = "CE-ISLAND-CAP-1.0"
+pub const ENGINE_TAG: str = "pure-blood-0.0.26"
+pub const SERVER_VERSION: str = "1.0.0"
+pub const LICENSE_SPDX: str = "MIT OR Apache-2.0"
+pub const WORKER_COUNT: u64 = 16
+pub const MAX_BODY_BYTES: u64 = 32768
+pub const MAX_ACTIVE_PILLS: u64 = 64
+pub const DEFAULT_TTL_S: u64 = 300
+pub const MIN_TTL_S: u64 = 5
+pub const MAX_TTL_S: u64 = 86400
+pub const MAX_TITLE_BYTES: u64 = 96
+pub const MAX_SUBTITLE_BYTES: u64 = 180
+pub const MAX_PILL_ID_BYTES: u64 = 64
+pub const MAX_URI_BYTES: u64 = 256
+
+pub const RIGHT_READ: str = "island.read"
+pub const RIGHT_PUBLISH: str = "island.publish"
+pub const RIGHT_DISMISS: str = "island.dismiss"
+pub const RIGHT_ADMIN: str = "island.admin"
+
+@derive(std.Json)
+pub struct IslandPill {
+    pub pill_id: str
+    pub app_uri: str
+    pub title: str
+    pub subtitle: str
+    pub progress_pct: u8
+    pub state: str
+    pub action_uri: str
+    pub ttl_s: u64
+    pub priority: u8
+    pub publisher: str
+    pub created_at_s: u64
+    pub updated_at_s: u64
+    pub expires_at_s: u64
+}
+
+@derive(std.Json)
+pub struct PersistedState {
+    pub schema: str
+    pub updated_at_s: u64
+    pub pills: Vec<IslandPill>
+    pub revoked_grants: Vec<str>
+}
+
+pub struct PublishRequest {
+    pub pill_id: str
+    pub app_uri: str
+    pub title: str
+    pub subtitle: str
+    pub progress_pct: u8
+    pub state: str
+    pub action_uri: str
+    pub ttl_s: u64
+    pub priority_override: Option<u8>
+}
+
+pub struct IslandGrant {
+    pub grant_id: str
+    pub subject: str
+    pub issuer: str
+    pub app_scope: str
+    pub rights: Vec<str>
+    pub expires_at_s: u64
+    pub revoked: bool
+}
+
+pub struct IslandStore {
+    pub pills: Vec<IslandPill>
+    pub revoked_grants: Vec<str>
+    pub total_published: u64
+    pub total_dismissed: u64
+    pub total_denied: u64
+}
+
+pub struct AuthDecision {
+    pub ok: bool
+    pub status: str
+    pub error_code: str
+    pub detail: str
+    pub subject: str
+}
+
+pub struct OpOutcome {
+    pub ok: bool
+    pub status: str
+    pub error_code: str
+    pub detail: str
+    pub pill: Option<IslandPill>
+}
+
+pub fn empty_store() -> IslandStore {
+    IslandStore {
+        pills: [],
+        revoked_grants: [],
+        total_published: 0,
+        total_dismissed: 0,
+        total_denied: 0,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// String, Time, Hash & Encoding Helpers
+// -----------------------------------------------------------------------------
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn is_safe_pill_id(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_PILL_ID_BYTES {
+        return false
+    }
+    if raw.contains("..") {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = is_alnum_byte(b) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn blake3_hex(s: str, num_bytes: u64) -> str {
+    let raw = std.bytes.of_str(s)
+    let digest = std.hash.blake3(raw.view_of())
+    let limit = if num_bytes > 32 { 32 } else { num_bytes }
+    let out = std.bytes.Bytes.with_capacity(limit * 2)
+    for i in 0..limit {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    out.to_str() catch { std.Malformed { .. } => "000000000000" }
+}
+
+pub fn now_unix_s() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        return 1798586900
+    }
+    (ts.ns / 1000000000).to_u64()
+}
+
+pub fn push_json_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "[encoding_error]" }
+}
+
+// -----------------------------------------------------------------------------
+// Fail-Closed Security Guards (CE-SCOPE-20, Pure ce://, 10 Secret Families)
+// -----------------------------------------------------------------------------
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn is_loopback_router_leak(raw: str) -> bool {
+    let low = ascii_lower(raw.trim())
+    low.contains("127.0.0.1:7780")
+        || low.contains("localhost:7780")
+        || low.contains("[::1]:7780")
+        || low.starts_with("ce://web/127.0.0.1")
+        || low.starts_with("ce://web/localhost")
+}
+
+/// Strictly validates a pure native `ce://` URI. Rejects http/https, loopback, traversal, and control bytes.
+pub fn is_valid_ce_uri(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() < 6 || s.len() > MAX_URI_BYTES {
+        return false
+    }
+    let low = ascii_lower(s)
+    if !low.starts_with("ce://") {
+        return false
+    }
+    if low.contains("127.0.0.1")
+        || low.contains("localhost")
+        || low.contains("[::1]")
+        || low.contains(":7780")
+        || low.contains("..")
+        || low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains("%5c")
+        || low.contains("http://")
+        || low.contains("https://")
+    {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 92 || b == 127 {
+            return false
+        }
+    }
+    // First byte of host/slug after "ce://" must be alphanumeric.
+    let slug_first = s.byte(5)
+    is_alnum_byte(slug_first)
+}
+
+/// Detects 10 secret token families plus credential assignment patterns fail-closed.
+pub fn contains_secret_family(raw: str) -> bool {
+    let low = ascii_lower(raw)
+    if raw.contains("sk-proj-")
+        || raw.contains("sk-ant-")
+        || raw.contains("ghp_")
+        || raw.contains("gho_")
+        || raw.contains("github_pat_")
+        || raw.contains("glpat-")
+        || raw.contains("AIza")
+        || raw.contains("AKIA")
+        || raw.contains("xoxb-")
+        || raw.contains("xoxp-")
+        || raw.contains("-----BEGIN ")
+        || raw.contains("Bearer eyJ")
+        || raw.contains("ce_tok_")
+    {
+        return true
+    }
+    low.contains("aws_secret_access_key")
+        || low.contains("private_key")
+        || low.contains("password=")
+        || low.contains("api_key=")
+        || low.contains("secret_key=")
+}
+
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") {
+        return false
+    }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == 0 || b == 92 || b < 32 {
+            return false
+        }
+    }
+    let low = ascii_lower(rel)
+    if low.contains("..") || low.contains("%2e") || low.contains("%2f") || low.contains("%5c") {
+        return false
+    }
+    if low.contains(".env")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.contains("id_rsa")
+        || low.contains("id_ed25519")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("credential")
+        || low.contains("passwd")
+    {
+        return false
+    }
+    true
+}
+
+/// Fail-closed check for Leif's 4 personal-signature passkey locks.
+pub fn is_passkey_locked_action(action: str) -> bool {
+    let a = ascii_lower(action.trim())
+    a == "pay"
+        || a == "payout"
+        || a == "transfer_money"
+        || a == "sign_legal"
+        || a == "signlegal"
+        || a == "permanent_delete"
+        || a == "permanentdelete"
+        || a == "external_send"
+        || a == "externalsend"
+        || a == "send_email"
+}
+
+pub fn normalize_pill_state(raw: str) -> Option<str> {
+    let s = ascii_lower(raw.trim())
+    if s == "idle" || s == "running" || s == "ok" || s == "warn" || s == "urgent" {
+        return .Some(s)
+    }
+    .None
+}
+
+pub fn default_priority_for_state(state: str) -> u8 {
+    if state == "urgent" { return 100 }
+    if state == "warn" { return 75 }
+    if state == "running" { return 50 }
+    if state == "ok" { return 30 }
+    10
+}
+
+// -----------------------------------------------------------------------------
+// Default-Deny Capability Gate & Scope Attenuation
+// -----------------------------------------------------------------------------
+
+priv fn grant_has_right(grant: IslandGrant, required: str) -> bool {
+    for r in grant.rights {
+        let low = ascii_lower(r.trim())
+        if low == RIGHT_ADMIN || low == "*" || low == ascii_lower(required) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scope_allows_app_uri(app_scope: str, target_uri: str) -> bool {
+    let sc = ascii_lower(app_scope.trim())
+    if sc == "*" || sc == "ce://*" {
+        return true
+    }
+    if !is_valid_ce_uri(sc) {
+        return false
+    }
+    let tgt = ascii_lower(target_uri.trim())
+    tgt == sc || tgt.starts_with("$sc/") || tgt.starts_with("$sc#") || tgt.starts_with("$sc?")
+}
+
+priv fn is_grant_revoked_in_store(st: IslandStore, grant_id: str) -> bool {
+    for id in st.revoked_grants {
+        if id == grant_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn authorize_grant(
+    st: IslandStore,
+    grant_opt: Option<IslandGrant>,
+    required_right: str,
+    target_app_uri: str,
+    now_s: u64,
+) -> AuthDecision {
+    let .Some(grant) = grant_opt else {
+        return AuthDecision {
+            ok: false,
+            status: "401 Unauthorized",
+            error_code: "MissingGrant",
+            detail: "Valid X-Ce-Cap capability grant required for ce://island mutation",
+            subject: "",
+        }
+    }
+    if grant.grant_id.trim().is_empty() || grant.subject.trim().is_empty() || grant.issuer.trim().is_empty() {
+        return AuthDecision {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "InvalidGrant",
+            detail: "Grant missing required id, subject, or issuer",
+            subject: "",
+        }
+    }
+    if grant.revoked || is_grant_revoked_in_store(st, grant.grant_id) {
+        return AuthDecision {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "RevokedGrant",
+            detail: "Capability grant has been revoked",
+            subject: "",
+        }
+    }
+    if grant.expires_at_s == 0 || now_s >= grant.expires_at_s {
+        return AuthDecision {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "ExpiredGrant",
+            detail: "Capability grant has expired",
+            subject: "",
+        }
+    }
+    if !grant_has_right(grant, required_right) {
+        return AuthDecision {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "InsufficientRight",
+            detail: "Grant lacks required right: $required_right",
+            subject: "",
+        }
+    }
+    if !target_app_uri.is_empty() && !scope_allows_app_uri(grant.app_scope, target_app_uri) {
+        return AuthDecision {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "ScopeDenied",
+            detail: "Grant scope '${grant.app_scope}' does not cover '$target_app_uri'",
+            subject: "",
+        }
+    }
+    AuthDecision {
+        ok: true,
+        status: "200 OK",
+        error_code: "",
+        detail: "",
+        subject: grant.subject.clone(),
+    }
+}
+
+/// Parses `X-Ce-Cap` into a structured `IslandGrant`. Fails closed (`.None`) on empty, anonymous, or unknown tokens.
+/// Supported formats:
+/// - `net.scale:*` (standing mesh admin grant, scoped to `*`)
+/// - `net.scale:app:island` (publish + dismiss + read across `ce://*`)
+/// - `net.scale:island:publish` (publish + read across `ce://*`)
+/// - `net.scale:island:dismiss` (dismiss + read across `ce://*`)
+/// - `net.scale:island:read` (read-only)
+/// - `ceg1:<grant_id>:<subject>:<scope>:<rights_csv>:<expires_at_s>` (attenuated grant; scope e.g. `ce://trana` or `*`)
+pub fn parse_cap_header(cap_hdr: str, person_hdr: str, now_s: u64) -> Option<IslandGrant> {
+    let raw = cap_hdr.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    if contains_secret_family(raw) {
+        return .None
+    }
+    let person_clean = person_hdr.trim()
+    let low_person = ascii_lower(person_clean)
+    if low_person == "anonymous" || low_person == "guest" {
+        return .None
+    }
+    let default_subject = if !person_clean.is_empty() { person_clean } else { "mesh-peer" }
+    let low = ascii_lower(raw)
+
+    if low == "net.scale:*" {
+        return .Some(IslandGrant {
+            grant_id: "mesh-admin-${blake3_hex(raw, 6)}",
+            subject: default_subject,
+            issuer: "ce-scale-mesh",
+            app_scope: "*",
+            rights: [RIGHT_ADMIN],
+            expires_at_s: now_s + 3600,
+            revoked: false,
+        })
+    }
+    if low == "net.scale:app:island" {
+        return .Some(IslandGrant {
+            grant_id: "mesh-island-${blake3_hex(raw, 6)}",
+            subject: default_subject,
+            issuer: "ce-scale-mesh",
+            app_scope: "*",
+            rights: [RIGHT_READ, RIGHT_PUBLISH, RIGHT_DISMISS],
+            expires_at_s: now_s + 3600,
+            revoked: false,
+        })
+    }
+    if low == "net.scale:island:publish" || low == "right.islandpublish" {
+        return .Some(IslandGrant {
+            grant_id: "mesh-pub-${blake3_hex(raw, 6)}",
+            subject: default_subject,
+            issuer: "ce-scale-mesh",
+            app_scope: "*",
+            rights: [RIGHT_READ, RIGHT_PUBLISH],
+            expires_at_s: now_s + 3600,
+            revoked: false,
+        })
+    }
+    if low == "net.scale:island:dismiss" || low == "right.islanddismiss" {
+        return .Some(IslandGrant {
+            grant_id: "mesh-dis-${blake3_hex(raw, 6)}",
+            subject: default_subject,
+            issuer: "ce-scale-mesh",
+            app_scope: "*",
+            rights: [RIGHT_READ, RIGHT_DISMISS],
+            expires_at_s: now_s + 3600,
+            revoked: false,
+        })
+    }
+    if low == "net.scale:island:read" || low == "right.islandread" {
+        return .Some(IslandGrant {
+            grant_id: "mesh-read-${blake3_hex(raw, 6)}",
+            subject: default_subject,
+            issuer: "ce-scale-mesh",
+            app_scope: "*",
+            rights: [RIGHT_READ],
+            expires_at_s: now_s + 3600,
+            revoked: false,
+        })
+    }
+    if low.starts_with("ceg1|") {
+        // Pipe-delimited attenuated grant so `ce://...` scopes never collide with `:`:
+        // ceg1|<grant_id>|<subject>|<scope>|<rights_csv>|<expires_at_s>
+        let parts = raw.split("|")
+        if parts.len() != 6 {
+            return .None
+        }
+        let exp = std.num.parse_u64(parts[5].trim()) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        let rights_raw = parts[4].trim().split(",")
+        let rights: Vec<str> = []
+        for r in rights_raw {
+            let rt = r.trim()
+            if !rt.is_empty() {
+                rights.push(rt)
+            }
+        }
+        if rights.is_empty() {
+            return .None
+        }
+        return .Some(IslandGrant {
+            grant_id: parts[1].trim(),
+            subject: parts[2].trim(),
+            issuer: "ceg1-issuer",
+            app_scope: parts[3].trim(),
+            rights: move rights,
+            expires_at_s: exp,
+            revoked: false,
+        })
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Store Operations: Prune, Sort, Publish/Upsert, Dismiss, Revoke
+// -----------------------------------------------------------------------------
+
+pub fn prune_expired(mut st: IslandStore, now_s: u64) -> u64 {
+    let kept: Vec<IslandPill> = []
+    let removed: u64 = 0
+    for p in st.pills {
+        if now_s < p.expires_at_s {
+            kept.push(p.clone())
+        } else {
+            removed += 1
+        }
+    }
+    st.pills = move kept
+    removed
+}
+
+priv fn pill_comes_before(a: IslandPill, b: IslandPill) -> bool {
+    if a.priority != b.priority {
+        return a.priority > b.priority
+    }
+    if a.updated_at_s != b.updated_at_s {
+        return a.updated_at_s > b.updated_at_s
+    }
+    a.pill_id < b.pill_id
+}
+
+pub fn sorted_active_pills(st: IslandStore, now_s: u64) -> Vec<IslandPill> {
+    let out: Vec<IslandPill> = []
+    for p in st.pills {
+        if now_s < p.expires_at_s {
+            out.push(p.clone())
+        }
+    }
+    // Simple insertion sort (N <= 64): zero allocation overhead, deterministic ordering.
+    let n = out.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            if pill_comes_before(out[j], out[j - 1]) {
+                let tmp = out[j - 1].clone()
+                out[j - 1] = out[j].clone()
+                out[j] = move tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn revoke_grant_id(mut st: IslandStore, grant_id: str) -> bool {
+    let gid = grant_id.trim()
+    if gid.is_empty() || is_grant_revoked_in_store(st, gid) {
+        return false
+    }
+    st.revoked_grants.push(gid)
+    true
+}
+
+pub fn publish_pill(
+    mut st: IslandStore,
+    grant_opt: Option<IslandGrant>,
+    req: PublishRequest,
+    now_s: u64,
+) -> OpOutcome {
+    let _ = prune_expired(mut st, now_s)
+
+    let app_uri = req.app_uri.trim()
+    if !is_valid_ce_uri(app_uri) {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "InvalidCeUri",
+            detail: "app_uri must be a pure native ce://<slug> URI (http/https/loopback/traversal rejected fail-closed)",
+            pill: .None,
+        }
+    }
+
+    let auth = authorize_grant(st, grant_opt, RIGHT_PUBLISH, app_uri, now_s)
+    if !auth.ok {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: auth.status,
+            error_code: auth.error_code,
+            detail: auth.detail,
+            pill: .None,
+        }
+    }
+
+    let action_uri = req.action_uri.trim()
+    if !action_uri.is_empty() && !is_valid_ce_uri(action_uri) {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "InvalidActionUri",
+            detail: "action_uri must be empty or a pure native ce://<slug> URI",
+            pill: .None,
+        }
+    }
+
+    let title_raw = req.title.trim()
+    let sub_raw = req.subtitle.trim()
+    if title_raw.is_empty() {
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "MissingTitle",
+            detail: "title must be non-empty",
+            pill: .None,
+        }
+    }
+    if contains_secret_family(title_raw) || contains_secret_family(sub_raw) || contains_secret_family(app_uri) || contains_secret_family(action_uri) {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "SecretRejected",
+            detail: "Secret token pattern detected and rejected fail-closed",
+            pill: .None,
+        }
+    }
+    if is_passkey_locked_action(title_raw) || is_passkey_locked_action(sub_raw) {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: "403 Forbidden",
+            error_code: "PasskeyRequired",
+            detail: "Personal-signature passkey lock enforced fail-closed; open ce://approve",
+            pill: .None,
+        }
+    }
+
+    let .Some(state_norm) = normalize_pill_state(req.state) else {
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "InvalidState",
+            detail: "state must be one of: idle, running, ok, warn, urgent",
+            pill: .None,
+        }
+    }
+
+    if req.progress_pct > 100 {
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "InvalidProgress",
+            detail: "progress_pct must be between 0 and 100",
+            pill: .None,
+        }
+    }
+
+    let ttl_clamped = if req.ttl_s == 0 {
+        DEFAULT_TTL_S
+    } else if req.ttl_s < MIN_TTL_S {
+        MIN_TTL_S
+    } else if req.ttl_s > MAX_TTL_S {
+        MAX_TTL_S
+    } else {
+        req.ttl_s
+    }
+
+    let title_clean = truncate_utf8(title_raw, MAX_TITLE_BYTES)
+    let sub_clean = truncate_utf8(sub_raw, MAX_SUBTITLE_BYTES)
+    let pid = if !req.pill_id.trim().is_empty() {
+        let p = req.pill_id.trim()
+        if !is_safe_pill_id(p) {
+            return OpOutcome {
+                ok: false,
+                status: "400 Bad Request",
+                error_code: "InvalidPillId",
+                detail: "pill_id must match [a-zA-Z0-9._-]{1,64} without '..'",
+                pill: .None,
+            }
+        }
+        p
+    } else {
+        "pill-${blake3_hex("$app_uri|$title_clean", 6)}"
+    }
+
+    let prio: u8 = match req.priority_override {
+        .Some(v) => if v > 100 { 100 } else { v },
+        .None => default_priority_for_state(state_norm),
+    }
+
+    // Check existing pill for upsert (preserving created_at_s).
+    let found_idx: u64 = 999999
+    for i in 0..st.pills.len() {
+        if st.pills[i].pill_id == pid {
+            found_idx = i
+            break
+        }
+    }
+
+    let created_at = if found_idx != 999999 { st.pills[found_idx].created_at_s } else { now_s }
+    let pill = IslandPill {
+        pill_id: pid.clone(),
+        app_uri: app_uri,
+        title: title_clean,
+        subtitle: sub_clean,
+        progress_pct: req.progress_pct,
+        state: state_norm,
+        action_uri: action_uri,
+        ttl_s: ttl_clamped,
+        priority: prio,
+        publisher: auth.subject,
+        created_at_s: created_at,
+        updated_at_s: now_s,
+        expires_at_s: now_s + ttl_clamped,
+    }
+
+    if found_idx != 999999 {
+        st.pills[found_idx] = pill.clone()
+    } else {
+        if st.pills.len() >= MAX_ACTIVE_PILLS {
+            // Evict lowest-priority oldest pill to stay strictly bounded.
+            let drop_idx: u64 = 0
+            for i in 1..st.pills.len() {
+                if pill_comes_before(st.pills[drop_idx], st.pills[i]) {
+                    drop_idx = i
+                }
+            }
+            let next_pills: Vec<IslandPill> = []
+            for i in 0..st.pills.len() {
+                if i != drop_idx {
+                    next_pills.push(st.pills[i].clone())
+                }
+            }
+            next_pills.push(pill.clone())
+            st.pills = move next_pills
+        } else {
+            st.pills.push(pill.clone())
+        }
+    }
+    st.total_published += 1
+
+    OpOutcome {
+        ok: true,
+        status: "200 OK",
+        error_code: "",
+        detail: "",
+        pill: .Some(pill),
+    }
+}
+
+pub fn dismiss_pill(
+    mut st: IslandStore,
+    grant_opt: Option<IslandGrant>,
+    pill_id: str,
+    now_s: u64,
+) -> OpOutcome {
+    let _ = prune_expired(mut st, now_s)
+    let pid = pill_id.trim()
+    if !is_safe_pill_id(pid) {
+        return OpOutcome {
+            ok: false,
+            status: "400 Bad Request",
+            error_code: "InvalidPillId",
+            detail: "Invalid pill_id format",
+            pill: .None,
+        }
+    }
+
+    let found_idx: u64 = 999999
+    let target_app = ""
+    for i in 0..st.pills.len() {
+        if st.pills[i].pill_id == pid {
+            found_idx = i
+            target_app = st.pills[i].app_uri.clone()
+            break
+        }
+    }
+
+    // Check auth against target pill's app_uri (or wildcard when not found to avoid leaking existence).
+    let auth = authorize_grant(st, grant_opt, RIGHT_DISMISS, target_app, now_s)
+    if !auth.ok {
+        st.total_denied += 1
+        return OpOutcome {
+            ok: false,
+            status: auth.status,
+            error_code: auth.error_code,
+            detail: auth.detail,
+            pill: .None,
+        }
+    }
+
+    if found_idx == 999999 {
+        return OpOutcome {
+            ok: false,
+            status: "404 Not Found",
+            error_code: "PillNotFound",
+            detail: "No active pill with id '$pid'",
+            pill: .None,
+        }
+    }
+
+    let removed = st.pills[found_idx].clone()
+    let kept: Vec<IslandPill> = []
+    for i in 0..st.pills.len() {
+        if i != found_idx {
+            kept.push(st.pills[i].clone())
+        }
+    }
+    st.pills = move kept
+    st.total_dismissed += 1
+
+    OpOutcome {
+        ok: true,
+        status: "200 OK",
+        error_code: "",
+        detail: "",
+        pill: .Some(removed),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// JSON Serialization
+// -----------------------------------------------------------------------------
+
+pub fn push_pill_json(mut out: std.bytes.Bytes, p: IslandPill) {
+    out.push_str("{\"pill_id\":")
+    push_json_quoted(mut out, p.pill_id)
+    out.push_str(",\"app_uri\":")
+    push_json_quoted(mut out, p.app_uri)
+    out.push_str(",\"title\":")
+    push_json_quoted(mut out, p.title)
+    out.push_str(",\"subtitle\":")
+    push_json_quoted(mut out, p.subtitle)
+    out.push_str(",\"progress_pct\":")
+    out.push_u64(p.progress_pct.to_u64())
+    out.push_str(",\"state\":")
+    push_json_quoted(mut out, p.state)
+    out.push_str(",\"action_uri\":")
+    push_json_quoted(mut out, p.action_uri)
+    out.push_str(",\"ttl_s\":")
+    out.push_u64(p.ttl_s)
+    out.push_str(",\"priority\":")
+    out.push_u64(p.priority.to_u64())
+    out.push_str(",\"publisher\":")
+    push_json_quoted(mut out, p.publisher)
+    out.push_str(",\"created_at_s\":")
+    out.push_u64(p.created_at_s)
+    out.push_str(",\"updated_at_s\":")
+    out.push_u64(p.updated_at_s)
+    out.push_str(",\"expires_at_s\":")
+    out.push_u64(p.expires_at_s)
+    out.push_byte(125)
+}
+
+pub fn island_state_json(st: IslandStore, host_node: str, now_s: u64) -> str {
+    let pills = sorted_active_pills(st, now_s)
+    let out = std.bytes.Bytes.with_capacity(512 + pills.len() * 320)
+    out.push_str("{\"ok\":true,\"protocol\":\"")
+    out.push_str(PROTOCOL_TAG)
+    out.push_str("\",\"cell\":\"")
+    out.push_str(CELL_ID)
+    out.push_str("\",\"ce_uri\":\"ce://island\",\"host_node\":")
+    push_json_quoted(mut out, host_node)
+    out.push_str(",\"now_s\":")
+    out.push_u64(now_s)
+    out.push_str(",\"count\":")
+    out.push_u64(pills.len())
+    out.push_str(",\"max_active_pills\":")
+    out.push_u64(MAX_ACTIVE_PILLS)
+    out.push_str(",\"primary\":")
+    if !pills.is_empty() {
+        push_pill_json(mut out, pills[0])
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"pills\":[")
+    for i in 0..pills.len() {
+        if i > 0 { out.push_byte(44) }
+        push_pill_json(mut out, pills[i])
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode_error\"}" }
+}
+
+pub fn capability_manifest_json(host_node: str) -> str {
+    "{\"ok\":true,\"cell\":\"$CELL_ID\",\"license\":\"$LICENSE_SPDX\",\"engine\":\"$ENGINE_TAG\",\"version\":\"$SERVER_VERSION\",\"protocol\":\"$PROTOCOL_TAG\",\"host_node\":\"$host_node\",\"uri\":\"ce://island\",\"scope\":\"CE-SCOPE-20\",\"approve_uri\":\"ce://approve\",\"required_caps\":[\"net.scale:app:island\",\"net.scale:island:publish\",\"net.scale:island:dismiss\",\"net.scale:island:read\"],\"rights\":[\"Right.IslandRead\",\"Right.IslandPublish\",\"Right.IslandDismiss\",\"Right.IslandAdmin\"],\"passkey_locks\":[\"Pay\",\"SignLegal\",\"PermanentDelete\",\"ExternalSend\"],\"operations\":[{\"name\":\"GetHealth\",\"method\":\"GET\",\"path\":\"/api/health\"},{\"name\":\"GetCapabilityManifest\",\"method\":\"GET\",\"path\":\"/.well-known/ce-capability.json\"},{\"name\":\"GetIslandState\",\"method\":\"GET\",\"path\":\"/api/island/state\"},{\"name\":\"PublishPill\",\"method\":\"POST\",\"path\":\"/api/island/publish\",\"right\":\"Right.IslandPublish\"},{\"name\":\"DismissPill\",\"method\":\"DELETE\",\"path\":\"/api/island/<pill_id>\",\"right\":\"Right.IslandDismiss\"},{\"name\":\"RevokeGrant\",\"method\":\"POST\",\"path\":\"/api/island/revoke\",\"right\":\"Right.IslandAdmin\"},{\"name\":\"VerifyDeny\",\"method\":\"GET\",\"path\":\"/api/verify-deny\"}],\"limits\":{\"workers\":$WORKER_COUNT,\"max_body_bytes\":$MAX_BODY_BYTES,\"max_active_pills\":$MAX_ACTIVE_PILLS,\"min_ttl_s\":$MIN_TTL_S,\"max_ttl_s\":$MAX_TTL_S,\"loopback_only\":true,\"loopback_leaks_allowed\":false}}"
+}
+
+pub fn health_json(st: IslandStore, host_node: str, now_s: u64) -> str {
+    let active = sorted_active_pills(st, now_s)
+    "{\"ok\":true,\"service\":\"ce-island-blood\",\"cell\":\"$CELL_ID\",\"license\":\"$LICENSE_SPDX\",\"protocol\":\"$PROTOCOL_TAG\",\"engine\":\"$ENGINE_TAG\",\"version\":\"$SERVER_VERSION\",\"workers\":$WORKER_COUNT,\"host_node\":\"$host_node\",\"ce_uri\":\"ce://island\",\"active_pills\":${active.len()},\"total_published\":${st.total_published},\"total_dismissed\":${st.total_dismissed},\"total_denied\":${st.total_denied},\"approve_uri\":\"ce://approve\"}"
+}
+
+pub fn save_state_to_disk(state_file: str, st: IslandStore, now_s: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if state_file.trim().is_empty() {
+        return
+    }
+    let dir = std.path.parent(state_file) catch { NotFound { .. } => return }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ce-island-blood: failed to create state dir '$dir'")
+            return
+        },
+    }
+    let snap = PersistedState {
+        schema: PROTOCOL_TAG,
+        updated_at_s: now_s,
+        pills: sorted_active_pills(st, now_s),
+        revoked_grants: st.revoked_grants.clone(),
+    }
+    let encoded = std.json.encode(snap)
+    let b = std.bytes.of_str(encoded)
+    std.sys.Fs.write(state_file, b) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("ce-island-blood: failed to persist state '$state_file'"),
+    }
+}
+
+pub fn load_state_from_disk(state_file: str, now_s: u64) -> IslandStore needs { std.sys.Fs } {
+    let st = empty_store()
+    if state_file.trim().is_empty() {
+        return st
+    }
+    let exists = std.sys.Fs.exists(state_file) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return st
+    }
+    let raw = std.sys.Fs.read_text(state_file) catch {
+        std.sys.IoError { .. } => return st,
+        std.Malformed { .. } => return st,
+    }
+    let parsed: PersistedState = std.json.decode(raw) catch {
+        std.json.Bad { .. } => return st,
+    }
+    for p in parsed.pills {
+        if now_s < p.expires_at_s && is_valid_ce_uri(p.app_uri) && !contains_secret_family(p.title) && !contains_secret_family(p.subtitle) {
+            st.pills.push(p.clone())
+        }
+    }
+    st.revoked_grants = parsed.revoked_grants
+    st
+}

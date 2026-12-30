@@ -1,0 +1,19 @@
+[cell]
+id = "cell:ce.island@1.0.0"
+name = "ce-island-blood"
+license = "MIT OR Apache-2.0"
+engine = "pure-blood-0.0.26"
+protocol = "CE-ISLAND-CAP-1.0"
+uris = ["ce://island"]
+scope = "CE-SCOPE-20"
+required_caps = ["net.scale:app:island", "net.scale:island:publish", "net.scale:island:dismiss"]
+passkey_locks = ["Pay", "SignLegal", "PermanentDelete", "ExternalSend"]
+approve_uri = "ce://approve"
+
+[limits]
+workers = 16
+max_body_bytes = 32768
+max_active_pills = 64
+min_ttl_s = 5
+max_ttl_s = 86400
+loopback_only = true

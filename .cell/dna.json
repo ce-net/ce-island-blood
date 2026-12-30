@@ -1,0 +1,105 @@
+{
+  "cell_id": "cell:ce.island@1.0.0",
+  "name": "ce-island-blood",
+  "license": "MIT OR Apache-2.0",
+  "engine": "pure-blood-0.0.26",
+  "protocol": "CE-ISLAND-CAP-1.0",
+  "uri": "ce://island",
+  "scope": "CE-SCOPE-20",
+  "description": "Shared native macOS Dynamic Island capability cell allowing any ce:// app to publish prioritized, expiring notch pills over post-quantum encrypted ce-scale.",
+  "required_caps": [
+    "net.scale:app:island",
+    "net.scale:island:publish",
+    "net.scale:island:dismiss",
+    "net.scale:island:read"
+  ],
+  "rights": [
+    "Right.IslandRead",
+    "Right.IslandPublish",
+    "Right.IslandDismiss",
+    "Right.IslandAdmin"
+  ],
+  "passkey_locks": [
+    "Pay",
+    "SignLegal",
+    "PermanentDelete",
+    "ExternalSend"
+  ],
+  "approve_uri": "ce://approve",
+  "operations": [
+    {
+      "name": "GetCapabilityManifest",
+      "method": "GET",
+      "path": "/.well-known/ce-capability.json",
+      "auth": "mesh-tunnel"
+    },
+    {
+      "name": "GetHealth",
+      "method": "GET",
+      "path": "/api/health",
+      "auth": "mesh-tunnel"
+    },
+    {
+      "name": "GetIslandState",
+      "method": "GET",
+      "path": "/api/island/state",
+      "auth": "mesh-tunnel",
+      "right": "Right.IslandRead"
+    },
+    {
+      "name": "PublishPill",
+      "method": "POST",
+      "path": "/api/island/publish",
+      "auth": "required",
+      "right": "Right.IslandPublish"
+    },
+    {
+      "name": "DismissPill",
+      "method": "DELETE",
+      "path": "/api/island/<pill_id>",
+      "auth": "required",
+      "right": "Right.IslandDismiss"
+    },
+    {
+      "name": "RevokeGrant",
+      "method": "POST",
+      "path": "/api/island/revoke",
+      "auth": "required",
+      "right": "Right.IslandAdmin"
+    },
+    {
+      "name": "VerifyDeny",
+      "method": "GET",
+      "path": "/api/verify-deny",
+      "auth": "fail-closed-probe",
+      "right": "Right.IslandPublish"
+    }
+  ],
+  "limits": {
+    "workers": 16,
+    "max_body_bytes": 32768,
+    "max_active_pills": 64,
+    "min_ttl_s": 5,
+    "max_ttl_s": 86400,
+    "loopback_only": true,
+    "loopback_leaks_allowed": false
+  },
+  "state_schema": {
+    "pill_fields": [
+      "pill_id",
+      "app_uri",
+      "title",
+      "subtitle",
+      "progress_pct",
+      "state",
+      "action_uri",
+      "ttl_s",
+      "priority",
+      "publisher",
+      "created_at_s",
+      "updated_at_s",
+      "expires_at_s"
+    ],
+    "allowed_states": ["idle", "running", "ok", "warn", "urgent"]
+  }
+}

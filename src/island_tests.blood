@@ -1,0 +1,248 @@
+namespace ce_island
+
+priv fn mk_pub(
+    pill_id: str,
+    app_uri: str,
+    title: str,
+    subtitle: str,
+    progress_pct: u8,
+    state: str,
+    action_uri: str,
+    ttl_s: u64,
+) -> PublishRequest {
+    PublishRequest {
+        pill_id: pill_id.clone(),
+        app_uri: app_uri.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        progress_pct: progress_pct,
+        state: state.clone(),
+        action_uri: action_uri.clone(),
+        ttl_s: ttl_s,
+        priority_override: .None,
+    }
+}
+
+test "pure ce:// URI validation rejects http, https, loopback, traversal, and control bytes" {
+    assert is_valid_ce_uri("ce://trana")
+    assert is_valid_ce_uri("ce://content-factory/job/42")
+    assert is_valid_ce_uri("ce://foreman#approvals")
+    assert !is_valid_ce_uri("")
+    assert !is_valid_ce_uri("http://127.0.0.1:18874/api/island/state")
+    assert !is_valid_ce_uri("https://apps.ce-net.com/foreman")
+    assert !is_valid_ce_uri("ce://127.0.0.1:7780/ce/trana")
+    assert !is_valid_ce_uri("ce://localhost/test")
+    assert !is_valid_ce_uri("ce://trana/../secret")
+    assert !is_valid_ce_uri("ce://trana/%2e%2e/x")
+    assert !is_valid_ce_uri("ce://trana with space")
+    assert !is_valid_ce_uri("ce:///leading-slash")
+    assert is_loopback_router_leak("http://127.0.0.1:7780/ce/island")
+    assert !is_loopback_router_leak("ce://island/api/island/state")
+}
+
+test "10 secret token families and passkey-locked actions fail closed" {
+    assert contains_secret_family("sk-proj-abc123")
+    assert contains_secret_family("sk-ant-api03-xyz")
+    assert contains_secret_family("ghp_123456789")
+    assert contains_secret_family("gho_123456789")
+    assert contains_secret_family("AIzaSyFakeKey")
+    assert contains_secret_family("AKIAIOSFODNN7EXAMPLE")
+    assert contains_secret_family("xoxb-123-456")
+    assert contains_secret_family("-----BEGIN PRIVATE KEY-----")
+    assert contains_secret_family("Bearer eyJhbGciOi")
+    assert contains_secret_family("ce_tok_deadbeef")
+    assert !contains_secret_family("Render complete: 1080p H.264")
+    assert is_passkey_locked_action("Pay")
+    assert is_passkey_locked_action("SignLegal")
+    assert is_passkey_locked_action("PermanentDelete")
+    assert is_passkey_locked_action("ExternalSend")
+    assert !is_passkey_locked_action("Render started")
+}
+
+test "default-deny capability gate enforces missing, expired, revoked, right, and scope attenuation" {
+    let st = empty_store()
+    let now: u64 = 1800000000
+
+    let missing = authorize_grant(st, .None, RIGHT_PUBLISH, "ce://trana", now)
+    assert !missing.ok
+    assert missing.error_code == "MissingGrant"
+    assert missing.status == "401 Unauthorized"
+
+    let expired = parse_cap_header("ceg1|g-exp|bot:trana|ce://trana|island.publish|1799999999", "", now)
+    let exp_res = authorize_grant(st, expired, RIGHT_PUBLISH, "ce://trana", now)
+    assert !exp_res.ok
+    assert exp_res.error_code == "ExpiredGrant"
+
+    let read_only = parse_cap_header("net.scale:island:read", "bot:viewer", now)
+    let ro_res = authorize_grant(st, read_only, RIGHT_PUBLISH, "ce://trana", now)
+    assert !ro_res.ok
+    assert ro_res.error_code == "InsufficientRight"
+
+    let scoped = parse_cap_header("ceg1|g-trana|bot:trana|ce://trana|island.publish,island.dismiss|1800003600", "", now)
+    let ok_res = authorize_grant(st, scoped, RIGHT_PUBLISH, "ce://trana/room/1", now)
+    assert ok_res.ok
+    let bad_scope = parse_cap_header("ceg1|g-trana|bot:trana|ce://trana|island.publish,island.dismiss|1800003600", "", now)
+    let esc_res = authorize_grant(st, bad_scope, RIGHT_PUBLISH, "ce://foreman", now)
+    assert !esc_res.ok
+    assert esc_res.error_code == "ScopeDenied"
+
+    assert revoke_grant_id(mut st, "g-rev")
+    let rev_grant = parse_cap_header("ceg1|g-rev|bot:x|*|island.publish|1800003600", "", now)
+    let rev_res = authorize_grant(st, rev_grant, RIGHT_PUBLISH, "ce://maps", now)
+    assert !rev_res.ok
+    assert rev_res.error_code == "RevokedGrant"
+}
+
+test "publish, priority sort, upsert, TTL expiry pruning, and dismiss lifecycle" {
+    let st = empty_store()
+    let now: u64 = 1800000000
+
+    let g1 = parse_cap_header("net.scale:app:island", "bot:trana", now)
+    let r1 = publish_pill(mut st, g1, mk_pub("trana-sync", "ce://trana", "Trana Sync", "4 nodes live", 40, "running", "ce://trana", 120), now)
+    assert r1.ok
+
+    let g2 = parse_cap_header("net.scale:app:island", "bot:foreman", now + 1)
+    let r2 = publish_pill(mut st, g2, mk_pub("urgent-gate", "ce://foreman", "Approval Ready", "1 passkey item", 100, "urgent", "ce://approve", 60), now + 1)
+    assert r2.ok
+
+    let g3 = parse_cap_header("net.scale:app:island", "bot:market", now + 2)
+    let r3 = publish_pill(mut st, g3, mk_pub("short-ttl", "ce://market", "Market Check", "Done", 100, "ok", "ce://market", 10), now + 2)
+    assert r3.ok
+
+    let ordered = sorted_active_pills(st, now + 2)
+    assert ordered.len() == 3
+    assert ordered[0].pill_id == "urgent-gate"
+    assert ordered[1].pill_id == "trana-sync"
+    assert ordered[2].pill_id == "short-ttl"
+
+    // Upsert preserves created_at_s and updates progress.
+    let g4 = parse_cap_header("net.scale:app:island", "bot:trana", now + 5)
+    let r4 = publish_pill(mut st, g4, mk_pub("trana-sync", "ce://trana", "Trana Sync", "Complete", 100, "ok", "ce://trana", 120), now + 5)
+    assert r4.ok
+    if r4.pill is .Some(up) {
+        assert up.created_at_s == now
+        assert up.updated_at_s == now + 5
+        assert up.progress_pct == 100
+    } else {
+        assert false
+    }
+
+    // After 15s, short-ttl (10s TTL from now+2) expires cleanly.
+    let after_exp = sorted_active_pills(st, now + 15)
+    assert after_exp.len() == 2
+
+    // Scoped dismiss cannot remove another app's pill.
+    let wrong_scope = parse_cap_header("ceg1|g-maps|bot:maps|ce://maps|island.dismiss|1800003600", "", now + 5)
+    let d_denied = dismiss_pill(mut st, wrong_scope, "urgent-gate", now + 5)
+    assert !d_denied.ok
+    assert d_denied.error_code == "ScopeDenied"
+
+    // Authorized dismiss succeeds.
+    let ok_dismiss = parse_cap_header("net.scale:island:dismiss", "leif", now + 5)
+    let d_ok = dismiss_pill(mut st, ok_dismiss, "urgent-gate", now + 5)
+    assert d_ok.ok
+    assert sorted_active_pills(st, now + 15).len() == 1
+}
+
+test "publish rejects invalid URI, secret payload, passkey action, and bad pill_id fail-closed" {
+    let st = empty_store()
+    let now: u64 = 1800000000
+
+    let g1 = parse_cap_header("net.scale:app:island", "bot:test", now)
+    let bad_uri = publish_pill(mut st, g1, mk_pub("p1", "http://127.0.0.1:9999", "Bad", "", 0, "running", "", 60), now)
+    assert !bad_uri.ok
+    assert bad_uri.error_code == "InvalidCeUri"
+
+    let g2 = parse_cap_header("net.scale:app:island", "bot:test", now)
+    let bad_action = publish_pill(mut st, g2, mk_pub("p2", "ce://maps", "Maps", "Twin ready", 50, "running", "https://apps.ce-net.com/maps", 60), now)
+    assert !bad_action.ok
+    assert bad_action.error_code == "InvalidActionUri"
+
+    let g3 = parse_cap_header("net.scale:app:island", "bot:test", now)
+    let bad_secret = publish_pill(mut st, g3, mk_pub("p3", "ce://trana", "Key sk-proj-leak", "oops", 0, "warn", "", 60), now)
+    assert !bad_secret.ok
+    assert bad_secret.error_code == "SecretRejected"
+
+    let g4 = parse_cap_header("net.scale:app:island", "bot:test", now)
+    let bad_pk = publish_pill(mut st, g4, mk_pub("p4", "ce://foreman", "ExternalSend", "do it", 0, "urgent", "ce://approve", 60), now)
+    assert !bad_pk.ok
+    assert bad_pk.error_code == "PasskeyRequired"
+
+    let g5 = parse_cap_header("net.scale:app:island", "bot:test", now)
+    let bad_id = publish_pill(mut st, g5, mk_pub("../escape", "ce://dungeon", "Dungeon", "ok", 10, "ok", "", 60), now)
+    assert !bad_id.ok
+    assert bad_id.error_code == "InvalidPillId"
+}
+
+priv fn wire_text(wire: std.bytes.Bytes) -> str {
+    wire.to_str() catch { std.Malformed { .. } => "MALFORMED_UTF8" }
+}
+
+test "HTTP dispatch enforces CE-ISLAND-CAP-1.0 contract and zero loopback leaks" {
+    let st = empty_store()
+    let now: u64 = 1800000000
+
+    let (cap_wire, _) = dispatch_http_pure("GET /.well-known/ce-capability.json HTTP/1.1\r\nHost: island\r\n\r\n", mut st, "debian", "<html></html>", now)
+    let cap_txt = wire_text(cap_wire)
+    assert cap_txt.contains("200 OK")
+    assert cap_txt.contains("CE-ISLAND-CAP-1.0")
+    assert cap_txt.contains("ce://island")
+    assert cap_txt.contains("Right.IslandPublish")
+    assert !cap_txt.contains("127.0.0.1:7780")
+
+    // Anonymous POST -> 401 fail-closed
+    let body = "{\"app_uri\":\"ce://content-factory\",\"title\":\"Render 1080p\",\"subtitle\":\"Scene 3\",\"progress_pct\":62,\"state\":\"running\",\"action_uri\":\"ce://content-factory\",\"ttl_s\":180}"
+    let anon_req = "POST /api/island/publish HTTP/1.1\r\nHost: island\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let (anon_wire, anon_dirty) = dispatch_http_pure(anon_req, mut st, "debian", "<html></html>", now)
+    let anon_txt = wire_text(anon_wire)
+    assert anon_txt.contains("401 Unauthorized")
+    assert anon_txt.contains("MissingGrant")
+    assert !anon_dirty
+
+    // Authorized POST -> 200 OK
+    let auth_req = "POST /api/island/publish HTTP/1.1\r\nHost: island\r\nX-Ce-Cap: net.scale:app:island\r\nX-Ce-Person: bot:cf\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let (pub_wire, pub_dirty) = dispatch_http_pure(auth_req, mut st, "debian", "<html></html>", now)
+    let pub_txt = wire_text(pub_wire)
+    assert pub_txt.contains("200 OK")
+    assert pub_txt.contains("Render 1080p")
+    assert pub_dirty
+
+    // GET /api/island/state returns the pill as primary
+    let (state_wire, _) = dispatch_http_pure("GET /api/island/state HTTP/1.1\r\nHost: island\r\n\r\n", mut st, "debian", "<html></html>", now + 1)
+    let state_txt = wire_text(state_wire)
+    assert state_txt.contains("200 OK")
+    assert state_txt.contains("\"count\":1")
+    assert state_txt.contains("ce://content-factory")
+
+    // Verify-deny probe without grant -> 403
+    let (vd_wire, _) = dispatch_http_pure("GET /api/verify-deny HTTP/1.1\r\nHost: island\r\n\r\n", mut st, "debian", "<html></html>", now + 1)
+    let vd_txt = wire_text(vd_wire)
+    assert vd_txt.contains("403 Forbidden")
+    assert vd_txt.contains("MissingGrant")
+
+    // Secret path -> 403
+    let (env_wire, _) = dispatch_http_pure("GET /.env HTTP/1.1\r\nHost: island\r\n\r\n", mut st, "debian", "<html></html>", now + 1)
+    let env_txt = wire_text(env_wire)
+    assert env_txt.contains("403 Forbidden")
+
+    // Loopback :7780 leak in referer -> 400
+    let (leak_wire, _) = dispatch_http_pure("GET /api/island/state HTTP/1.1\r\nHost: island\r\nReferer: http://127.0.0.1:7780/ce/island\r\n\r\n", mut st, "debian", "<html></html>", now + 1)
+    let leak_txt = wire_text(leak_wire)
+    assert leak_txt.contains("400 Bad Request")
+    assert leak_txt.contains("LoopbackHttpLeak")
+
+    // Admin revoke blocks subsequent use of revoked grant_id
+    let rev_body = "{\"grant_id\":\"g-leak\"}"
+    let rev_req = "POST /api/island/revoke HTTP/1.1\r\nHost: island\r\nX-Ce-Cap: net.scale:*\r\nContent-Length: ${rev_body.len()}\r\n\r\n$rev_body"
+    let (rev_wire, rev_dirty) = dispatch_http_pure(rev_req, mut st, "debian", "<html></html>", now + 1)
+    assert wire_text(rev_wire).contains("200 OK")
+    assert rev_dirty
+    let bad_rev_req = "POST /api/island/publish HTTP/1.1\r\nHost: island\r\nX-Ce-Cap: ceg1|g-leak|bot:x|*|island.publish|1800003600\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let (blocked_wire, _) = dispatch_http_pure(bad_rev_req, mut st, "debian", "<html></html>", now + 2)
+    assert wire_text(blocked_wire).contains("RevokedGrant")
+
+    // Anonymous DELETE -> 401
+    let (del_anon, _) = dispatch_http_pure("DELETE /api/island/cf-1 HTTP/1.1\r\nHost: island\r\n\r\n", mut st, "debian", "<html></html>", now + 1)
+    let del_txt = wire_text(del_anon)
+    assert del_txt.contains("401 Unauthorized")
+}

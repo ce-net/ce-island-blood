@@ -1,0 +1,477 @@
+namespace ce_island
+
+pub struct ServerConfig {
+    pub host_node: str
+    pub state_file: str
+    pub web_dir: str
+}
+
+pub fn dup_config(c: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        host_node: c.host_node.clone(),
+        state_file: c.state_file.clone(),
+        web_dir: c.web_dir.clone(),
+    }
+}
+
+priv fn hex_val_byte(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+pub fn url_decode(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if plus_as_space && b == 43 {
+            out.push_byte(32)
+            continue(i + 1)
+        }
+        if b == 37 && i + 2 < n {
+            let hi = hex_val_byte(s.byte(i + 1))
+            let lo = hex_val_byte(s.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h * 16) + l)
+                continue(i + 3)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => "/" }
+}
+
+priv fn parse_request_line(req: str) -> Vec<str> {
+    let lines = req.lines()
+    if lines.is_empty() { return [] }
+    lines[0].trim().split(" ")
+}
+
+pub fn extract_header_val(req: str, target_lower: str) -> str {
+    let hdr_end = req.find("\r\n\r\n") catch { NotFound { .. } => req.len() }
+    let hdr_block = req[0..hdr_end]
+    for line in hdr_block.lines() {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let name = ascii_lower(line[0..colon].clone()).trim()
+        if name == target_lower {
+            if colon + 1 < line.len() {
+                return line[(colon + 1)..line.len()].trim()
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn extract_body(req: str) -> str {
+    let pos = req.find("\r\n\r\n") catch { NotFound { .. } => return "" }
+    let start = pos + 4
+    if start >= req.len() { return "" }
+    req[start..req.len()].clone()
+}
+
+priv fn parse_content_length(req: str) -> u64 {
+    let v = extract_header_val(req, "content-length")
+    if v.is_empty() { return 0 }
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+priv fn strip_ce_prefix(raw_path: str) -> str {
+    if raw_path == "/ce/island" {
+        return "/"
+    }
+    if raw_path.starts_with("/ce/island/") {
+        return raw_path[10..raw_path.len()].clone()
+    }
+    raw_path.clone()
+}
+
+pub fn build_http_wire(status: str, ctype: str, body: [u8], head_only: bool) -> std.bytes.Bytes {
+    let blen = body.len()
+    let out = std.bytes.Bytes.with_capacity(384 + (if head_only { 0 } else { blen }))
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nServer: ce-island-blood/")
+    out.push_str(SERVER_VERSION)
+    out.push_str("\r\nX-CE-Cell: ")
+    out.push_str(CELL_ID)
+    out.push_str("\r\nX-CE-Protocol: ")
+    out.push_str(PROTOCOL_TAG)
+    out.push_str("\r\nX-CE-Engine: ")
+    out.push_str(ENGINE_TAG)
+    out.push_str("\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Type: ")
+    out.push_str(ctype)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(blen)
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    if !head_only {
+        out.push_bytes(body)
+    }
+    out
+}
+
+pub fn build_json_wire(status: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    build_http_wire(status, "application/json; charset=utf-8", std.bytes.of_str(body), head_only)
+}
+
+pub fn build_html_wire(status: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    build_http_wire(status, "text/html; charset=utf-8", std.bytes.of_str(body), head_only)
+}
+
+priv fn json_error_body(code: str, detail: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192 + detail.len())
+    out.push_str("{\"ok\":false,\"error\":")
+    push_json_quoted(mut out, code)
+    out.push_str(",\"detail\":")
+    push_json_quoted(mut out, detail)
+    out.push_str(",\"ce_uri\":\"ce://island\",\"approve_uri\":\"ce://approve\"}")
+    out.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"internal\"}" }
+}
+
+priv fn parse_publish_json(body: str) -> Result<PublishRequest, str> {
+    let b = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(b.view_of())
+
+    let app_uri = (root.opt_str("app_uri") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? ""
+    let title = (root.opt_str("title") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? ""
+    let subtitle = (root.opt_str("subtitle") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? ""
+    let state = (root.opt_str("state") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? "running"
+    let action_uri = (root.opt_str("action_uri") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? ""
+    let pill_id = (root.opt_str("pill_id") catch { std.json.Bad { .. } => return .Err("Malformed JSON body") }) ?? ""
+
+    let progress_u64: u64 = 0
+    if (root.opt_field("progress_pct") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+        progress_u64 = pc.as_u64() catch { std.json.Bad { .. } => return .Err("progress_pct must be an integer 0..100") }
+    }
+    if progress_u64 > 100 {
+        return .Err("progress_pct must be between 0 and 100")
+    }
+
+    let ttl_u64: u64 = DEFAULT_TTL_S
+    if (root.opt_field("ttl_s") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        ttl_u64 = tc.as_u64() catch { std.json.Bad { .. } => return .Err("ttl_s must be an integer") }
+    }
+
+    let prio_opt: Option<u8> = .None
+    if (root.opt_field("priority") catch { std.json.Bad { .. } => .None }) is .Some(prc) {
+        let pv = prc.as_u64() catch { std.json.Bad { .. } => return .Err("priority must be an integer 0..100") }
+        prio_opt = .Some(if pv > 100 { 100u8 } else { pv.to_u8() })
+    }
+
+    .Ok(PublishRequest {
+        pill_id: move pill_id,
+        app_uri: move app_uri,
+        title: move title,
+        subtitle: move subtitle,
+        progress_pct: progress_u64.to_u8(),
+        state: move state,
+        action_uri: move action_uri,
+        ttl_s: ttl_u64,
+        priority_override: prio_opt,
+    })
+}
+
+priv fn fallback_index_html(host_node: str) -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ce://island — Native Mac Dynamic Island</title></head><body style=\"background:#0c0f12;color:#f1eee8;font-family:ui-monospace,monospace;padding:24px\"><h1>ce://island · $CELL_ID</h1><p>Pure Blood 0.0.26 · $PROTOCOL_TAG · host=${html_escape(host_node)}</p><p><a style=\"color:#f5a524\" href=\"/api/island/state\">/api/island/state</a> · <a style=\"color:#f5a524\" href=\"/.well-known/ce-capability.json\">capability JSON</a> · <a style=\"color:#f5a524\" href=\"ce://approve\">ce://approve</a></p></body></html>"
+}
+
+priv fn load_web_index(web_dir: str, host_node: str) -> str needs { std.sys.Fs } {
+    if !web_dir.trim().is_empty() {
+        let p = std.path.join(web_dir, "index.html")
+        let html = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => return fallback_index_html(host_node),
+            std.Malformed { .. } => return fallback_index_html(host_node),
+        }
+        if !html.is_empty() {
+            return html
+        }
+    }
+    fallback_index_html(host_node)
+}
+
+/// Pure testable HTTP dispatcher operating against an explicit `IslandStore` and wall clock `now_s`.
+pub fn dispatch_http_pure(
+    raw_req: str,
+    mut st: IslandStore,
+    host_node: str,
+    index_html: str,
+    now_s: u64,
+) -> (std.bytes.Bytes, bool) {
+    let parts = parse_request_line(raw_req)
+    if parts.len() < 2 {
+        return (build_json_wire("400 Bad Request", json_error_body("BadRequestLine", "Malformed HTTP request line"), false), false)
+    }
+    let method = parts[0]
+    let target = parts[1]
+    let head_only = method == "HEAD"
+
+    let qpos = target.find("?") catch { NotFound { .. } => target.len() }
+    let raw_path = strip_ce_prefix(url_decode(target[0..qpos], false))
+    let referer_hdr = extract_header_val(raw_req, "referer")
+    if is_loopback_router_leak(target) || is_loopback_router_leak(referer_hdr) {
+        return (build_json_wire("400 Bad Request", json_error_body("LoopbackHttpLeak", "Use pure native ce://island URIs only"), head_only), false)
+    }
+
+    if raw_path.contains("..") || raw_path.contains("\\") || raw_path.contains(".env") {
+        return (build_json_wire("403 Forbidden", json_error_body("PathOrSecretDenied", "Fail-closed path/secret containment rejected request"), head_only), false)
+    }
+
+    if raw_path == "/.well-known/ce-capability.json" && (method == "GET" || head_only) {
+        return (build_json_wire("200 OK", capability_manifest_json(host_node), head_only), false)
+    }
+    if (raw_path == "/api/health" || raw_path == "/health") && (method == "GET" || head_only) {
+        return (build_json_wire("200 OK", health_json(st, host_node, now_s), head_only), false)
+    }
+    if raw_path == "/api/island/state" && (method == "GET" || head_only) {
+        return (build_json_wire("200 OK", island_state_json(st, host_node, now_s), head_only), false)
+    }
+    if (raw_path == "/" || raw_path == "/index.html") && (method == "GET" || head_only) {
+        return (build_html_wire("200 OK", index_html, head_only), false)
+    }
+
+    let cap_hdr = extract_header_val(raw_req, "x-ce-cap")
+    let person_hdr = extract_header_val(raw_req, "x-ce-person")
+    let grant_opt = parse_cap_header(cap_hdr, person_hdr, now_s)
+
+    if raw_path == "/api/verify-deny" && (method == "GET" || head_only) {
+        let auth = authorize_grant(st, grant_opt, RIGHT_PUBLISH, "", now_s)
+        if !auth.ok {
+            st.total_denied += 1
+            return (build_json_wire("403 Forbidden", json_error_body(auth.error_code, auth.detail), head_only), false)
+        }
+        return (build_json_wire("200 OK", "{\"ok\":true,\"authorized\":true,\"ce_uri\":\"ce://island\"}", head_only), false)
+    }
+
+    if raw_path == "/api/island/publish" && method == "POST" {
+        let action_hdr = extract_header_val(raw_req, "x-ce-action")
+        if is_passkey_locked_action(action_hdr) {
+            st.total_denied += 1
+            return (build_json_wire("403 Forbidden", json_error_body("PasskeyRequired", "Personal-signature passkey lock enforced fail-closed"), false), false)
+        }
+        let body = extract_body(raw_req)
+        if body.len() > MAX_BODY_BYTES {
+            return (build_json_wire("413 Payload Too Large", json_error_body("PayloadTooLarge", "Body exceeds 32768 bytes"), false), false)
+        }
+        // Fail-closed auth check BEFORE parsing untrusted body if no grant present.
+        if grant_opt.is_none() {
+            st.total_denied += 1
+            return (build_json_wire("401 Unauthorized", json_error_body("MissingGrant", "Valid X-Ce-Cap capability grant required for POST /api/island/publish"), false), false)
+        }
+        let pub_req = match parse_publish_json(body) {
+            .Ok(r) => r,
+            .Err(msg) => return (build_json_wire("400 Bad Request", json_error_body("InvalidJson", msg), false), false),
+        }
+        let outcome = publish_pill(mut st, grant_opt, pub_req, now_s)
+        if !outcome.ok {
+            return (build_json_wire(outcome.status, json_error_body(outcome.error_code, outcome.detail), false), false)
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"ok\":true,\"protocol\":\"")
+        out.push_str(PROTOCOL_TAG)
+        out.push_str("\",\"ce_uri\":\"ce://island\",\"pill\":")
+        if outcome.pill is .Some(p) {
+            push_pill_json(mut out, p)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str("}")
+        let s = out.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+        return (build_json_wire("200 OK", s, false), true)
+    }
+
+    if raw_path == "/api/island/revoke" && method == "POST" {
+        let auth = authorize_grant(st, grant_opt, RIGHT_ADMIN, "", now_s)
+        if !auth.ok {
+            st.total_denied += 1
+            return (build_json_wire(auth.status, json_error_body(auth.error_code, auth.detail), false), false)
+        }
+        let body = extract_body(raw_req)
+        let b = std.bytes.of_str(body)
+        let root = std.json.Cursor.new(b.view_of())
+        let gid = (root.opt_str("grant_id") catch { std.json.Bad { .. } => return (build_json_wire("400 Bad Request", json_error_body("InvalidJson", "Malformed JSON body"), false), false) }) ?? ""
+        if gid.trim().is_empty() {
+            return (build_json_wire("400 Bad Request", json_error_body("MissingGrantId", "grant_id is required"), false), false)
+        }
+        let added = revoke_grant_id(mut st, gid)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"ok\":true,\"revoked\":")
+        out.push_str(if added { "true" } else { "false" })
+        out.push_str(",\"grant_id\":")
+        push_json_quoted(mut out, gid.trim())
+        out.push_str(",\"ce_uri\":\"ce://island\"}")
+        let s = out.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+        return (build_json_wire("200 OK", s, false), added)
+    }
+
+    if raw_path.starts_with("/api/island/") && method == "DELETE" {
+        let pid = raw_path[12..raw_path.len()].trim()
+        if pid.is_empty() || pid == "state" || pid == "publish" {
+            return (build_json_wire("400 Bad Request", json_error_body("InvalidPillId", "Specify pill_id in DELETE /api/island/<pill_id>"), false), false)
+        }
+        let outcome = dismiss_pill(mut st, grant_opt, pid, now_s)
+        if !outcome.ok {
+            return (build_json_wire(outcome.status, json_error_body(outcome.error_code, outcome.detail), false), false)
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"ok\":true,\"dismissed\":true,\"pill_id\":")
+        push_json_quoted(mut out, pid)
+        out.push_str(",\"ce_uri\":\"ce://island\"}")
+        let s = out.to_str() catch { std.Malformed { .. } => "{\"ok\":true,\"dismissed\":true}" }
+        return (build_json_wire("200 OK", s, false), true)
+    }
+
+    if method == "OPTIONS" {
+        return (build_json_wire("204 No Content", "", true), false)
+    }
+
+    if raw_path.len() > 1 && !is_safe_rel_path(raw_path[1..raw_path.len()]) {
+        return (build_json_wire("403 Forbidden", json_error_body("PathOrSecretDenied", "Fail-closed path/secret containment rejected request"), head_only), false)
+    }
+
+    (build_json_wire("404 Not Found", json_error_body("NotFound", "Route not found on ce://island"), head_only), false)
+}
+
+priv fn read_full_http_request(conn: std.os.Fd, mut buf: std.bytes.Bytes, mut tmp: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    buf.clear()
+    let expected_total: u64 = 0
+    let headers_done = false
+    loop (reads: u64 = 0) {
+        if reads >= 64 || buf.len() >= MAX_BODY_BYTES + 16384 {
+            break
+        }
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(conn, mut tmp, 8192) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(tmp.view_of())
+        if !headers_done {
+            let current = buf.to_str() catch { std.Malformed { .. } => return .None }
+            let hdr_pos = current.find("\r\n\r\n") catch { NotFound { .. } => 99999999 }
+            if hdr_pos != 99999999 {
+                headers_done = true
+                let cl = parse_content_length(current)
+                let clamped = if cl > MAX_BODY_BYTES { MAX_BODY_BYTES } else { cl }
+                expected_total = hdr_pos + 4 + clamped
+            }
+        }
+        if headers_done && buf.len() >= expected_total {
+            break
+        }
+        continue(reads + 1)
+    }
+    if buf.is_empty() { return .None }
+    match try buf.to_str() {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn send_all_quiet(conn: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.send(conn, data) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_worker(
+    move rx: std.sync.Receiver<std.os.Fd>,
+    move st_box: std.sync.Shared<std.sync.Mutex<IslandStore>>,
+    cfg: ServerConfig,
+    index_html: str,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(2048)
+    loop (handled: u64 = 0) {
+        let conn = rx.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if read_full_http_request(conn, mut buf, mut tmp) is .Some(raw_req) {
+            let now_s = now_unix_s()
+            let (wire, dirty) = std.sync.Shared.with_mutex(st_box) { mut st =>
+                dispatch_http_pure(raw_req, mut st, cfg.host_node, index_html, now_s)
+            }
+            if dirty {
+                let snap_for_disk = std.sync.Shared.with_mutex(st_box) { mut st =>
+                    IslandStore {
+                        pills: sorted_active_pills(st, now_s),
+                        revoked_grants: st.revoked_grants.clone(),
+                        total_published: st.total_published,
+                        total_dismissed: st.total_dismissed,
+                        total_denied: st.total_denied,
+                    }
+                }
+                save_state_to_disk(cfg.state_file, snap_for_disk, now_s)
+            }
+            let _ = send_all_quiet(conn, wire.view_of())
+        }
+        std.sys.Net.close_quiet(move conn)
+        continue(handled + 1)
+    }
+    std.sync.Shared.release_mutex(move st_box)
+    std.sync.Receiver.release(move rx)
+}
+
+pub fn serve_http(port: u16, cfg: ServerConfig) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ce-island-blood: failed to bind 127.0.0.1:$port")
+            return 1
+        }
+    }
+    let now_s = now_unix_s()
+    let init_store = load_state_from_disk(cfg.state_file, now_s)
+    let index_html = load_web_index(cfg.web_dir, cfg.host_node)
+    let st_box = std.sync.Shared.new_mutex(move init_store)
+
+    std.sys.Stdio.eprintln("ce-island-blood v$SERVER_VERSION ($ENGINE_TAG, $PROTOCOL_TAG, $WORKER_COUNT workers) listening on 127.0.0.1:$port -> ce://island")
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    let conn_sink = conn_ch.sink()
+    std.sync.Channel.with_receiver(conn_ch) { conn_rx =>
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _w in 0..WORKER_COUNT {
+                let t = fork {
+                    let w_rx = conn_rx.share()
+                    let w_st = st_box.share()
+                    run_worker(move w_rx, move w_st, dup_config(cfg), index_html.clone())
+                }
+                workers.push_linear(move t)
+            }
+            loop (accepted: u64 = 1) {
+                if accepted == 0 { break }
+                let conn = std.sys.Net.accept(listener) catch {
+                    std.sys.IoError { .. } => continue(accepted + 1),
+                }
+                match conn_sink.send(move conn) {
+                    .Ok(()) => {},
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    },
+                }
+                continue(accepted + 1)
+            }
+            std.sync.Sink.close(conn_sink)
+            workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    std.sync.Sink.release(move conn_sink)
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Shared.release_mutex(move st_box)
+    std.sys.Net.close_quiet(move listener)
+    0
+}
